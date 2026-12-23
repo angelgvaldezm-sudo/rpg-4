@@ -1,0 +1,75 @@
+rules_version = '2';
+service cloud.firestore {
+ match /databases/{database}/documents {
+   function signed(){return request.auth != null;}
+   function own(uid){return signed() && request.auth.uid == uid;}
+   function platform(){return signed() && 'lifeRpgAdmin' in request.auth.token && request.auth.token.lifeRpgAdmin == true;}
+   function groupPath(g){return /databases/$(database)/documents/lr2_groups/$(g);}
+   function memberPath(g,u){return /databases/$(database)/documents/lr2_groups/$(g)/members/$(u);}
+   function isOwner(g){return signed() && get(groupPath(g)).data.owner == request.auth.uid;}
+   function inGroup(g){return signed() && (isOwner(g) || exists(memberPath(g,request.auth.uid)));}
+   function openGroup(g){return get(groupPath(g)).data.deleted == false;}
+   function activeGroup(g){return openGroup(g) && get(groupPath(g)).data.archived == false;}
+   function admin(g){return signed() && (platform() || isOwner(g) || (exists(memberPath(g,request.auth.uid)) && get(memberPath(g,request.auth.uid)).data.role == 'admin'));}
+   function str(s,n){return s is string && s.size() <= n;}
+   function role(r){return r in ['owner','admin','member'];}
+   function validGroup(g){let d=request.resource.data;return d.id==g && str(d.name,100) && d.name.size()>0 && str(d.description,500) && str(d.emoji,12) && d.owner is string && d.inviteCode.matches('^[A-Z2-9]{8}$') && d.archived is bool && d.deleted is bool && d.ranking is bool && d.gallery is bool && d.proofRequired is bool && d.cooperation is bool && d.banned is map && d.banned.size() <= 500 && d.boss is map && d.boss.target is int && d.boss.target>=1 && d.boss.target<=100000;}
+   function validActivity(a){let d=request.resource.data;return d.id==a && str(d.name,120) && d.name.size()>0 && str(d.emoji,12) && str(d.category,80) && d.frequency is int && d.frequency>=1 && d.frequency<=7 && d.archived is bool;}
+   function validMember(u){let d=request.resource.data;return d.uid==u && str(d.name,80) && str(d.emoji,12) && role(d.role) && d.inviteCode is string;}
+   function inviteValid(g,code){let p=/databases/$(database)/documents/lr2_invites/$(code);return exists(p) && get(p).data.active == true && get(p).data.groupId == g && activeGroup(g) && !(request.auth.uid in get(groupPath(g)).data.banned);}
+   match /lr2_users/{uid}/items/{itemId} {
+     allow read, delete: if own(uid);
+     allow create, update: if own(uid) && request.resource.data.id == itemId && request.resource.data.type in ['profile','area','habit','skill','project','season','quest','boss','enemy','reward','workout','exercise','meal','knowledge','journal','finance','idea','event','groupRef'];
+   }
+   match /lr2_invites/{code} {
+     allow get: if signed();
+     allow list: if false;
+     allow create: if signed() && code.matches('^[A-Z2-9]{8}$') && request.resource.data.active == true && getAfter(groupPath(request.resource.data.groupId)).data.inviteCode == code && (getAfter(groupPath(request.resource.data.groupId)).data.owner == request.auth.uid || admin(request.resource.data.groupId));
+     allow update: if admin(resource.data.groupId) && request.resource.data.groupId==resource.data.groupId && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active']);
+     allow delete: if false;
+   }
+   match /lr2_groups/{g} {
+     allow get: if inGroup(g) || platform();
+     allow list: if false;
+     allow create: if signed() && request.resource.data.owner==request.auth.uid && request.resource.data.deleted==false && validGroup(g);
+     allow update: if validGroup(g) && ((admin(g) && request.resource.data.owner==resource.data.owner && (request.resource.data.deleted==resource.data.deleted || isOwner(g) || platform())) || (isOwner(g) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['owner']) && exists(memberPath(g,request.resource.data.owner)) && getAfter(memberPath(g,request.resource.data.owner)).data.role=='owner' && getAfter(memberPath(g,request.auth.uid)).data.role=='admin'));
+     // Eliminar es una baja lógica; el borrado definitivo de subcolecciones es una operación administrativa de servidor.
+     allow delete: if false;
+     match /members/{u} {
+       allow get: if own(u) || ((inGroup(g)||platform()) && openGroup(g));
+       allow list: if (inGroup(g)||platform()) && openGroup(g);
+       allow create: if own(u) && validMember(u) && ((request.resource.data.role=='owner' && getAfter(groupPath(g)).data.owner==u) || (request.resource.data.role=='member' && inviteValid(g,request.resource.data.inviteCode)));
+       allow update: if validMember(u) && openGroup(g) && ((own(u) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','emoji'])) || (isOwner(g) && u!=get(groupPath(g)).data.owner && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role']) && (request.resource.data.role in ['member','admin'] || (request.resource.data.role=='owner' && getAfter(groupPath(g)).data.owner==u))) || (isOwner(g) && own(u) && request.resource.data.role=='admin' && getAfter(groupPath(g)).data.owner!=u && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role'])));
+       allow delete: if (own(u)||admin(g)) && u!=get(groupPath(g)).data.owner;
+     }
+     match /activities/{a} {
+       allow read: if (inGroup(g)||platform()) && openGroup(g);
+       allow create: if validActivity(a) && ((signed() && getAfter(groupPath(g)).data.owner==request.auth.uid) || (admin(g)&&openGroup(g)));
+       allow update: if admin(g) && openGroup(g) && validActivity(a);
+       allow delete: if false;
+     }
+     match /attendances/{a} {
+       function validAttendance(){let d=request.resource.data;return d.id==a && d.uid is string && str(d.activityId,160) && a==d.activityId+'_'+d.uid+'_'+d.date && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') && str(d.activityName,120) && str(d.name,80) && str(d.note,1000) && str(d.image,240000) && d.voided is bool;}
+       function available(){let p=/databases/$(database)/documents/lr2_groups/$(g)/activities/$(request.resource.data.activityId);return exists(p)&&get(p).data.archived==false;}
+       allow read: if (inGroup(g)||platform()) && openGroup(g);
+       allow create: if activeGroup(g) && inGroup(g) && own(request.resource.data.uid) && validAttendance() && available() && request.resource.data.voided==false && (!get(groupPath(g)).data.proofRequired || request.resource.data.image.size()>0);
+       allow update: if openGroup(g) && validAttendance() && request.resource.data.uid==resource.data.uid && ((own(resource.data.uid)&&inGroup(g)&&request.resource.data.diff(resource.data).affectedKeys().hasOnly(['note','image','voided']) && (request.resource.data.voided==true || resource.data.voided==false || (activeGroup(g)&&available()&&(!get(groupPath(g)).data.proofRequired||request.resource.data.image.size()>0)))) || (admin(g)&&request.resource.data.diff(resource.data).affectedKeys().hasOnly(['note','image','voided'])));
+       allow delete: if false;
+     }
+     match /comments/{c} {
+       allow read: if (inGroup(g)||platform()) && openGroup(g);
+       allow create: if inGroup(g) && activeGroup(g) && own(request.resource.data.uid) && str(request.resource.data.text,300) && request.resource.data.text.size()>0 && str(request.resource.data.name,80) && request.resource.data.attendanceId is string && exists(/databases/$(database)/documents/lr2_groups/$(g)/attendances/$(request.resource.data.attendanceId));
+       allow update: if false;
+       allow delete: if openGroup(g) && (admin(g)||(inGroup(g)&&own(resource.data.uid)));
+     }
+     match /reactions/{r} {
+       allow read: if (inGroup(g)||platform()) && openGroup(g);
+       allow create: if inGroup(g) && activeGroup(g) && own(request.resource.data.uid) && request.resource.data.emoji in ['🔥','💪','👏'] && request.resource.data.attendanceId is string && exists(/databases/$(database)/documents/lr2_groups/$(g)/attendances/$(request.resource.data.attendanceId)) && ((request.resource.data.emoji=='🔥'&&r==request.resource.data.attendanceId+'_'+request.auth.uid+'_128293') || (request.resource.data.emoji=='💪'&&r==request.resource.data.attendanceId+'_'+request.auth.uid+'_128170') || (request.resource.data.emoji=='👏'&&r==request.resource.data.attendanceId+'_'+request.auth.uid+'_128079'));
+       allow delete: if openGroup(g) && (admin(g)||(inGroup(g)&&own(resource.data.uid)));
+       allow update: if false;
+     }
+   }
+   // Las rutas v12 no se abren. Conserva una copia de seguridad antes de publicar.
+   match /{document=**} {allow read,write: if false;}
+ }
+}
